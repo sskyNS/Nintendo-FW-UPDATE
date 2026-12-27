@@ -17,6 +17,10 @@ on:
         default: true
         type: boolean
 
+concurrency:
+  group: firmware-latest
+  cancel-in-progress: false
+
 jobs:
   update_release:
     runs-on: ubuntu-latest
@@ -242,3 +246,15 @@ jobs:
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Also repair an incomplete mirror when GitHub is already up to date.
+      - name: Sync latest release to Gitee
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "::warning::Set the GITEE_TOKEN repository secret to enable Gitee releases."
+            exit 0
+          fi
+          python3 .github/sync_gitee.py
