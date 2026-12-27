@@ -1,5 +1,6 @@
 """Mirror only the latest GitHub firmware release to Gitee."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ OWNER = "sskyswitch"
 REPO = "Nintendo-FW-UPDATE"
 PROJECT = f"/repos/{OWNER}/{REPO}"
 RELEASES = PROJECT + "/releases"
-PART_SIZE = 45_000_000
+PART_SIZE = 10_000_000
 ZIP = Path("Firmware.zip")
 
 
@@ -21,11 +22,17 @@ def gitee(method, route, *, optional=False, files=None, **fields):
     data = {"access_token": os.environ["GITEE_TOKEN"], **fields}
     args = {"params": data} if method in ("GET", "DELETE") else {"data": data}
     try:
-        response = requests.request(method, "https://gitee.com/api/v5" + route,
-                                    files=files, timeout=(180 if files else 15, 300),
-                                    allow_redirects=False, **args)
+        request = requests.Request(method, "https://gitee.com/api/v5" + route, files=files, **args)
+        with requests.Session() as session:
+            prepared = session.prepare_request(request)
+            if files:
+                # Send multipart data in blocks instead of one timed socket write.
+                prepared.body = io.BytesIO(prepared.body)
+            response = session.send(prepared, timeout=(45 if files else 15, 120),
+                                    allow_redirects=False)
     except requests.RequestException as exc:
-        raise ConnectionError(f"Gitee {method} {route}: {type(exc).__name__}") from None
+        reason = type(exc.__context__).__name__ if exc.__context__ else type(exc).__name__
+        raise ConnectionError(f"Gitee {method} {route}: {reason}") from None
     if response.status_code in (408, 429, 500, 502, 503, 504):
         raise ConnectionError(f"Gitee {method} {route}: HTTP {response.status_code}")
     if optional and response.status_code == 404:
