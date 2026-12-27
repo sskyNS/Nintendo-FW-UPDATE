@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 import requests
 
@@ -12,7 +13,7 @@ OWNER = "sskyswitch"
 REPO = "Nintendo-FW-UPDATE"
 PROJECT = f"/repos/{OWNER}/{REPO}"
 RELEASES = PROJECT + "/releases"
-PART_SIZE = 95_000_000
+PART_SIZE = 45_000_000
 ZIP = Path("Firmware.zip")
 
 
@@ -21,9 +22,12 @@ def gitee(method, route, *, optional=False, files=None, **fields):
     args = {"params": data} if method in ("GET", "DELETE") else {"data": data}
     try:
         response = requests.request(method, "https://gitee.com/api/v5" + route,
-                                    files=files, timeout=(15, 300), allow_redirects=False, **args)
-    except requests.RequestException:
-        raise SystemExit(f"Gitee {method} {route} connection failed") from None
+                                    files=files, timeout=(180 if files else 15, 300),
+                                    allow_redirects=False, **args)
+    except requests.RequestException as exc:
+        raise ConnectionError(f"Gitee {method} {route}: {type(exc).__name__}") from None
+    if response.status_code in (408, 429, 500, 502, 503, 504):
+        raise ConnectionError(f"Gitee {method} {route}: HTTP {response.status_code}")
     if optional and response.status_code == 404:
         return None
     if not 200 <= response.status_code < 300:
@@ -103,7 +107,21 @@ def sync(source):
             if old:
                 gitee("DELETE", f"{upload}/{old['id']}")
             stream.seek(index * PART_SIZE)
-            gitee("POST", upload, files={"file": (name, stream.read(length))})
+            payload = stream.read(length)
+            for attempt in range(1, 5):
+                print(f"Uploading {name} ({length} bytes), attempt {attempt}", flush=True)
+                try:
+                    gitee("POST", upload, files={"file": (name, payload)})
+                    break
+                except ConnectionError as exc:
+                    print(f"::warning::{exc}", flush=True)
+                    time.sleep(5 * attempt)
+                    # The server may have stored the part before the connection broke.
+                    saved = attachments().get(name)
+                    if saved and saved["size"] == length:
+                        break
+                    if saved or attempt == 4:
+                        raise
     for name in existing.keys() - parts.keys():
         gitee("DELETE", f"{upload}/{existing[name]['id']}")
     if {n: a["size"] for n, a in attachments().items()} != parts:
