@@ -1,4 +1,5 @@
 """Mirror only the latest GitHub firmware release to Gitee."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ REPO = "Nintendo-FW-UPDATE"
 PROJECT = f"/repos/{OWNER}/{REPO}"
 RELEASES = PROJECT + "/releases"
 PART_SIZE = 10_000_000
+UPLOAD_WORKERS = 4
 ZIP = Path("Firmware.zip")
 
 
@@ -73,8 +75,14 @@ def sync(source):
         raise SystemExit("Gitee latest is unmanaged, refusing to replace its attachments")
 
     def attachments():
-        return {a["name"]: a for a in gitee("GET", upload, per_page=100)
-                if re.fullmatch(r"Firmware\.zip(?:\.\d{3})?", a["name"])}
+        for attempt in range(1, 5):
+            try:
+                return {a["name"]: a for a in gitee("GET", upload, per_page=100)
+                        if re.fullmatch(r"Firmware\.zip(?:\.\d{3})?", a["name"])}
+            except ConnectionError:
+                if attempt == 4:
+                    raise
+                time.sleep(5 * attempt)
 
     if release:
         endpoint = f"{RELEASES}/{release['id']}"
@@ -99,39 +107,43 @@ def sync(source):
         upload = endpoint + "/attach_files"
         existing = {}
     elif pending not in release["body"]:
-        # Clear all old parts before allowing retries to reuse same-sized uploads.
-        gitee("PATCH", endpoint, **{**fields, "body": "同步中，暂勿下载。<!-- firmware-pending:reset -->"})
-        for old in existing.values():
-            gitee("DELETE", f"{upload}/{old['id']}")
-        existing = {}
+        if marker not in release["body"]:
+            # Clear old versions before marking same-sized parts resumable.
+            gitee("PATCH", endpoint, **{**fields, "body": "同步中，暂勿下载。<!-- firmware-pending:reset -->"})
+            for old in existing.values():
+                gitee("DELETE", f"{upload}/{old['id']}")
+            existing = {}
         gitee("PATCH", endpoint, **fields)
 
-    with ZIP.open("rb") as stream:
-        for index, (name, length) in enumerate(parts.items()):
-            old = existing.get(name)
-            if old and old["size"] == length and pending in release["body"]:
-                continue
-            if old:
-                gitee("DELETE", f"{upload}/{old['id']}")
+    def upload_part(index, name):
+        # Independent file handles keep seeks local to each worker.
+        with ZIP.open("rb") as stream:
             stream.seek(index * PART_SIZE)
-            payload = stream.read(length)
-            for attempt in range(1, 5):
-                print(f"Uploading {name} ({length} bytes), attempt {attempt}", flush=True)
-                try:
-                    gitee("POST", upload, files={"file": (name, payload)})
-                    break
-                except ConnectionError as exc:
-                    print(f"::warning::{exc}", flush=True)
-                    time.sleep(5 * attempt)
-                    # The server may have stored the part before the connection broke.
-                    saved = attachments().get(name)
-                    if saved and saved["size"] == length:
-                        break
-                    if saved or attempt == 4:
-                        raise
-    for name in existing.keys() - parts.keys():
-        gitee("DELETE", f"{upload}/{existing[name]['id']}")
-    if {n: a["size"] for n, a in attachments().items()} != parts:
+            payload = stream.read(parts[name])
+        try:
+            gitee("POST", upload, files={"file": (name, payload)})
+            print(f"Uploaded {name}", flush=True)
+        except ConnectionError as exc:
+            print(f"::warning::{name}: {exc}", flush=True)
+
+    for attempt in range(1, 5):
+        for name, old in list(existing.items()):
+            if parts.get(name) != old["size"]:
+                gitee("DELETE", f"{upload}/{old['id']}")
+                del existing[name]
+        missing = [(i, name) for i, name in enumerate(parts) if name not in existing]
+        if not missing:
+            break
+        workers = min(UPLOAD_WORKERS, len(missing))
+        print(f"Round {attempt}: {len(missing)}/{len(parts)} parts pending, {workers} workers", flush=True)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = [pool.submit(upload_part, i, name) for i, name in missing]
+            for job in jobs:
+                job.result()
+        # A disconnected request may have succeeded. Reconcile once per round.
+        time.sleep(5 * attempt)
+        existing = attachments()
+    if {n: a["size"] for n, a in existing.items()} != parts:
         raise SystemExit("Gitee attachment verification failed")
     gitee("PATCH", endpoint, tag_name="latest", name=title, body=body, prerelease="false")
     print(f"Published https://gitee.com/{OWNER}/{REPO}/releases/tag/latest")
