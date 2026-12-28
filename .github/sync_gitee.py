@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 
 import requests
@@ -20,7 +21,25 @@ UPLOAD_WORKERS = 4
 ZIP = Path("Firmware.zip")
 
 
-def gitee(method, route, *, optional=False, files=None, **fields):
+def gitee(method, route, **kwargs):
+    for attempt in range(4):
+        try:
+            return request_once(method, route, **kwargs)
+        except RateLimited as exc:
+            if method != "GET" or attempt == 3:
+                raise SystemExit(f"Gitee {method} {route}: rate limited; resume later") from None
+            delay = max(60 * 2**attempt, exc.args[0])
+            if delay > 900:
+                raise SystemExit("Gitee requested a longer cooldown; resume later") from None
+            print(f"::warning::Gitee read rate limited, waiting {delay}s", flush=True)
+            time.sleep(delay)
+
+
+class RateLimited(Exception):
+    pass
+
+
+def request_once(method, route, *, optional=False, files=None, **fields):
     data = {"access_token": os.environ["GITEE_TOKEN"], **fields}
     args = {"params": data} if method in ("GET", "DELETE") else {"data": data}
     try:
@@ -35,7 +54,14 @@ def gitee(method, route, *, optional=False, files=None, **fields):
     except requests.RequestException as exc:
         reason = type(exc.__context__).__name__ if exc.__context__ else type(exc).__name__
         raise ConnectionError(f"Gitee {method} {route}: {reason}") from None
-    if response.status_code in (408, 429, 500, 502, 503, 504):
+    if response.status_code == 429 or (response.status_code == 403 and
+            "rate limit" in response.text.lower() and "风险" not in response.text):
+        retry = response.headers.get("Retry-After", "")
+        raise RateLimited(int(retry) if retry.isdigit() else 0)
+    if response.status_code == 403:
+        reason = "security restriction" if "风险" in response.text else "access denied"
+        raise SystemExit(f"Gitee {method} {route}: HTTP 403 {reason}; check repository access before resuming")
+    if response.status_code in (408, 500, 502, 503, 504):
         raise ConnectionError(f"Gitee {method} {route}: HTTP {response.status_code}")
     if optional and response.status_code == 404:
         return None
@@ -115,7 +141,11 @@ def sync(source):
             existing = {}
         gitee("PATCH", endpoint, **fields)
 
+    stopped = threading.Event()
+
     def upload_part(index, name):
+        if stopped.is_set():
+            return
         # Independent file handles keep seeks local to each worker.
         with ZIP.open("rb") as stream:
             stream.seek(index * PART_SIZE)
@@ -125,6 +155,9 @@ def sync(source):
             print(f"Uploaded {name}", flush=True)
         except ConnectionError as exc:
             print(f"::warning::{name}: {exc}", flush=True)
+        except SystemExit:
+            stopped.set()
+            raise
 
     for attempt in range(1, 5):
         for name, old in list(existing.items()):

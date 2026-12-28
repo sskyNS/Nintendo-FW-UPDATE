@@ -1,0 +1,32 @@
+name: Isolated 23.6.0 upload benchmark
+on:
+  push:
+    branches: [verify-gitee-403-2360]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install requests
+      - name: Fetch and verify existing GitHub asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api 'repos/{owner}/{repo}/releases/tags/latest' > source.json
+          jq -e '.name=="Firmware 23.6.0"' source.json
+          gh release download latest -p Firmware.zip
+          echo 'f394605f82efa9731e03d806d6f10a3a6bfec0ea00de57cf27784cfaadaf441f  Firmware.zip' | sha256sum -c -
+      - name: Four-worker upload to private test repository
+        timeout-minutes: 345
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python -u .github/bench.py
